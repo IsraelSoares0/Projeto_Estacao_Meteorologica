@@ -7,6 +7,7 @@
 /**
  * ESTRUTURA DE DADOS
  */
+
 struct DataPacket {
     uint32_t timestamp_ms = 0;
     
@@ -18,6 +19,7 @@ struct DataPacket {
 /**
  * INICIALIZACAO DE OBJETOS
  */
+
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 Adafruit_BME280 bme;
 
