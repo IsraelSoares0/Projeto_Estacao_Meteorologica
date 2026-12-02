@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <Adafruit_BME280.h>
+#include <Adafruit_BMP280.h>
 #include <Adafruit_Sensor.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
@@ -13,7 +14,7 @@ struct DataPacket {
     
     float pressure_100 = 0.0f;
     float temperature = 0.0f;
-    float humidity = 0.0f;
+    // float humidity = 0.0f;
 };
 
 /**
@@ -21,7 +22,7 @@ struct DataPacket {
  */
 
 LiquidCrystal_I2C lcd(0x27, 16, 2);
-Adafruit_BME280 bme;
+Adafruit_BMP280 bmp;
 
 DataPacket pacote;
 
@@ -54,9 +55,9 @@ void inicializarLCD() {
 void coletarDados() {
     pacote.timestamp_ms = millis();
 
-    pacote.pressure_100 = bme.readPressure() / 100.0f;
-    pacote.temperature  = bme.readTemperature();
-    pacote.humidity     = bme.readHumidity();
+    pacote.pressure_100 = bmp.readPressure() / 100.0f;
+    pacote.temperature  = bmp.readTemperature();
+    // pacote.humidity     = bme.readHumidity();
 }
 
 /**
@@ -68,9 +69,48 @@ void imprimirDados() {
     Serial.printf("  - Tempo        |  %lu ms\n"  ,    pacote.timestamp_ms);
     Serial.printf("  - Pressao      |  %.2f hPa\n",    pacote.pressure_100);
     Serial.printf("  - Temperatura  |  %.2f ºC\n" ,    pacote.temperature);
-    Serial.printf("  - Umidade      |  %.2f %%\n" ,    pacote.humidity);
+    // Serial.printf("  - Umidade      |  %.2f %%\n" ,    pacote.humidity);
 
     Serial.printf("\n\n");
+}
+
+void scannerI2C() {
+    byte error, address;
+    int nDevices;
+
+    Serial.println("Scanning...");
+
+    nDevices = 0;
+    for(address = 1; address < 127; address++ ) 
+    {
+        // The i2c_scanner uses the return value of
+        // the Write.endTransmisstion to see if
+        // a device did acknowledge to the address.
+        Wire.beginTransmission(address);
+        error = Wire.endTransmission();
+
+        if (error == 0)
+        {
+        Serial.print("I2C device found at address 0x");
+        if (address<16) 
+            Serial.print("0");
+        Serial.print(address,HEX);
+        Serial.println("  !");
+
+        nDevices++;
+        }
+        else if (error==4) 
+        {
+        Serial.print("Unknown error at address 0x");
+        if (address<16) 
+            Serial.print("0");
+        Serial.println(address,HEX);
+        }    
+    }
+    if (nDevices == 0)
+        Serial.println("No I2C devices found\n");
+    else
+        Serial.println("done\n");
 }
 
 /**
@@ -78,18 +118,23 @@ void imprimirDados() {
  */
 
 void setup() {
+    Wire.begin();
+
     Serial.begin(115200);
-    delay(30);
+    while (!Serial);
+
 
     Serial.println("\n\n");
 
     Serial.println("CODIGO DE TESTES DE HARDWARE");
 
+    scannerI2C();
+
     // Inicializacao do display LCD
     inicializarLCD();
 
     // Inicializacao do BME 280
-    if (!bme.begin(0x76)) {
+    if (!bmp.begin(0x76)) {
         Serial.println("Erro ao inicializar BME280. Verifique fiacao e endereco I2C.");
         while (1);
     }
