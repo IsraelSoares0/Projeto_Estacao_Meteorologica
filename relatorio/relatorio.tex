@@ -1,0 +1,586 @@
+% !TEX program = pdflatex
+% Estação Meteorológica com ESP32 – Relatório do Projeto U3
+% Arquivos necessários na mesma pasta: projeto_funcional.jpg e lcd_leitura.jpg
+\documentclass[12pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[brazilian]{babel}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+
+% Atalhos
+\newcommand{\ic}{I\textsuperscript{2}C}
+\newcommand{\graus}{\textdegree{}C}
+\newcommand{\cod}[1]{\texttt{#1}}
+
+% Estilos TikZ
+\tikzset{
+  >=Stealth,
+  box/.style={draw, rounded corners=3pt, align=center, font=\small,
+              minimum width=3.1cm, minimum height=1.1cm, inner sep=4pt},
+  main/.style={box, thick, fill=blue!8, draw=blue!60!black},
+  lbl/.style={font=\scriptsize, text=black!70}
+}
+
+\begin{document}
+
+%--------------------------------------------------------------------
+% Capa
+\begin{titlepage}
+  \centering
+  \vspace*{1.5cm}
+  {\large Disciplina: \textbf{SISTEMAS EMBARCADOS}\par}
+  \vspace{2.5cm}
+  {\Huge\bfseries Estação Meteorológica com ESP32\par}
+  \vspace{0.8cm}
+  {\large Relatório do Projeto U3\par}
+  \vspace{3cm}
+  {\large\textbf{Grupo:}\par}
+  \vspace{0.4cm}
+  {\large
+  Hugo Henrique de Vasconcelos Figueiredo\\[4pt]
+  Normando de Almeida Rodrigues\\[4pt]
+  Israel Soares de Castro Filho\par}
+  \vfill
+  {\large 6 de dezembro de 2026\par}
+\end{titlepage}
+
+%--------------------------------------------------------------------
+\begin{abstract}
+A estação meteorológica mede temperatura e pressão atmosférica com um ESP32,
+mostra os valores em um display LCD 16x2 e grava cada leitura em uma memória
+flash W25Qxx para análise posterior. O firmware roda sobre FreeRTOS e é
+dividido em três tarefas principais: \textbf{Acquisition} (leitura do sensor),
+\textbf{Storage} (registro na flash) e \textbf{Display} (atualização do LCD).
+O sensor e o LCD compartilham o barramento I2C, a flash usa SPI, e mutexes
+protegem tanto o barramento quanto os dados compartilhados. Duas baterias
+18650 com conversor de 5~V alimentam o conjunto. O código-fonte está no
+\href{https://github.com/IsraelSoares0/Projeto_Estacao_Meteorologica}{repositório do projeto}.
+\end{abstract}
+
+%--------------------------------------------------------------------
+\section{Contextualização e motivação}
+
+Medir temperatura e pressão atmosférica de forma contínua, e guardar o
+histórico, é a base de qualquer monitoramento climático local; um
+microcontrolador de baixo custo permite fazer isso em um equipamento portátil,
+alimentado por bateria.
+
+Um aparelho que mostra só o valor instantâneo perde a informação mais útil, que
+é a tendência: a pressão, por exemplo, só ganha significado quando comparada às
+leituras anteriores. Já um aparelho que apenas registra não serve a quem está
+diante dele. A estação resolve os dois lados: exibe os valores no LCD e grava
+cada leitura em memória não volátil, que sobrevive à falta de energia e pode
+ser analisada depois.
+
+Motivações do projeto:
+\begin{itemize}
+  \item \textbf{Custo e portabilidade:} ESP32, sensor I2C e flash SPI são
+        componentes baratos, e duas células 18650 dispensam tomada.
+  \item \textbf{Registro persistente:} a flash W25Qxx guarda as leituras sem
+        depender de rede.
+  \item \textbf{Valor didático:} o problema obriga a coordenar sensor, display
+        e memória ao mesmo tempo, o que justifica um sistema operacional de
+        tempo real e exercita I2C, SPI, comunicação serial e temporização.
+\end{itemize}
+
+%--------------------------------------------------------------------
+\section{Objetivos e funcionalidades}
+
+O objetivo é construir uma estação meteorológica compacta, alimentada por
+bateria, que mede temperatura e pressão, exibe os dados em um LCD 16x2 e salva
+as leituras em uma memória W25Qxx. A Tabela~\ref{tab:funcionalidades} resume o
+que o firmware implementa.
+
+\begin{table}[htbp]
+\centering
+\caption{Funcionalidades implementadas.}
+\label{tab:funcionalidades}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{4.4cm}X@{}}
+\toprule
+Funcionalidade & Descrição \\
+\midrule
+Medição & Temperatura e pressão atmosférica lidas no sensor BMP280 (I2C) a
+  cada 2~s \\
+Exibição & Temperatura na linha 1 e pressão na linha 2 do LCD 16x2 (I2C),
+  atualizadas a cada 1~s \\
+Registro & Pacote com instante, pressão, temperatura e indicador de validade
+  gravado a cada 3~s na flash W25Qxx (SPI), com verificação por releitura \\
+Execução concorrente & Três tarefas FreeRTOS (Acquisition, Storage e Display)
+  sincronizadas por mutexes \\
+Alimentação & Duas baterias 18650 em paralelo e conversor de 5~V \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+%--------------------------------------------------------------------
+\section{Arquitetura embarcada}
+
+O ESP32 DevKit v1 é o nó central: lê o sensor e escreve no LCD pelo barramento
+I2C, grava na flash pelo barramento SPI (VSPI) e usa a porta serial
+(115200~baud) para depuração. A alimentação vem de duas baterias 18650 em
+paralelo, com um conversor que entrega 5~V ao ESP32 e ao LCD. A
+Figura~\ref{fig:hardware} mostra as ligações e a Figura~\ref{fig:prototipo} o
+protótipo montado.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.92, transform shape]
+  \node[box] (bat)  at (0,3)    {\textbf{2 baterias 18650}\\ {\scriptsize 3,7 V em paralelo}};
+  \node[box] (conv) at (0,1)    {\textbf{Conversor step-up}\\ {\scriptsize saída de 5 V}};
+  \node[main, minimum width=3.3cm, minimum height=2.8cm] (esp) at (4.8,1)
+        {\textbf{ESP32 DevKit v1}\\[2pt] {\scriptsize Tarefas FreeRTOS}\\ Acquisition\\ Storage\\ Display};
+  \node[box, minimum width=3.6cm] (bmp) at (9.8,3)
+        {\textbf{Sensor BMP280}\\ {\scriptsize temp. e pressão \textperiodcentered{} 0x76}};
+  \node[box, minimum width=3.6cm] (lcd) at (9.8,1)
+        {\textbf{LCD 16x2 (PCF8574)}\\ {\scriptsize endereço 0x27}};
+  \node[box, minimum width=4cm] (fl) at (4.8,-2.6)
+        {\textbf{Flash W25Qxx}\\ {\scriptsize log circular dos pacotes}};
+  \node[box] (mon) at (0,-1.4) {\textbf{Monitor serial}\\ {\scriptsize PC \textperiodcentered{} depuração}};
+
+  \draw[->] (bat) -- (conv);
+  \draw[->] (conv) -- (esp) node[midway, above, lbl] {5 V};
+  \draw[<->] (esp.east) -- (lcd.west);
+  \draw[->] (7.5,1) |- (bmp.west);
+  \node[lbl, align=center] at (9.8,0.1) {I2C: SDA 21 \textperiodcentered{} SCL 22};
+  \draw[<->] (esp.south) -- (fl.north)
+        node[midway, right, lbl, align=left] {SPI: MOSI 23 \textperiodcentered{} MISO 19\\
+                                              SCK 18 \textperiodcentered{} CS 5};
+  \draw[->] (esp.west |- 0,0) -| (mon.north) node[pos=0.25, below, lbl] {Serial (UART)};
+\end{tikzpicture}
+\caption{Arquitetura de hardware: o ESP32 é o mestre dos dois barramentos;
+sensor e LCD dividem o I2C, e só a flash usa o SPI.}
+\label{fig:hardware}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{../docs/projeto_funcional.jpg}
+\caption{Protótipo montado em protoboard: ESP32, módulos do sensor e da flash,
+LCD com módulo I2C e suporte com duas baterias 18650.}
+\label{fig:prototipo}
+\end{figure}
+
+\subsection{Descrição dos componentes}
+
+\paragraph{ESP32 DevKit v1.}
+É a placa de desenvolvimento com o microcontrolador ESP32, de 32 bits e dois
+núcleos, que executa todo o firmware. Fornece os pinos de entrada e saída, os
+controladores I2C e SPI usados pelos periféricos, a porta serial (UART), por
+onde saem as mensagens de depuração, e a conversão da alimentação de 5~V
+recebida para a tensão de operação do chip. Os dois núcleos permitem separar a
+aquisição, no núcleo 1, da gravação e do display, no núcleo 0.
+
+\paragraph{Sensor BMP280.}
+Sensor digital de pressão barométrica e temperatura \cite{bosch-bmp280},
+ligado ao I2C no endereço 0x76. O módulo entrega os valores já medidos pelo
+sensor, e a biblioteca Adafruit BMP280 \cite{adafruit-bmp280} aplica os
+coeficientes de calibração e converte o resultado em graus Celsius e pascais.
+O firmware divide a pressão por 100 para obter hPa. É o único sensor da
+estação.
+
+\paragraph{Display LCD 16x2 com módulo PCF8574.}
+Mostra 2 linhas de 16 caracteres. O módulo I2C baseado no PCF8574 converte a
+interface paralela do LCD em um barramento de dois fios, o que economiza pinos
+do ESP32 e permite compartilhar o I2C com o sensor. O endereço é 0x27.
+Exibe a temperatura e a pressão atuais e uma mensagem de espera enquanto não há
+leitura válida; o símbolo de grau é um caractere personalizado.
+
+\paragraph{Memória flash W25Qxx.}
+Memória flash serial do tipo NOR, acessada por SPI, que guarda as leituras
+mesmo sem energia. Na flash, a gravação só muda bits de 1 para 0, então um
+setor de 4096 bytes precisa ser apagado (todos os bytes em 0xFF) antes de ser
+regravado. O firmware lê o identificador JEDEC e a capacidade na
+inicialização, por meio da biblioteca SPIMemory \cite{spimemory}.
+
+\paragraph{Baterias 18650.}
+Células de íon de lítio recarregáveis, com 3,7~V nominais. Duas células em
+paralelo mantêm a tensão e somam a capacidade, o que aumenta a autonomia do
+equipamento portátil.
+
+\paragraph{Conversor step-up.}
+Eleva a tensão das baterias, abaixo de 5~V, para 5~V estáveis, que alimentam o
+ESP32 e o LCD.
+
+\paragraph{Protoboard e fios jumper.}
+Interligam os módulos sem solda, o que facilita ajustar a fiação durante os
+testes. O protótipo usa duas protoboards (Figura~\ref{fig:prototipo}).
+
+\subsection{Ligações}
+
+\begin{table}[htbp]
+\centering
+\caption{Mapa de pinos do ESP32.}
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+Sinal & GPIO do ESP32 & Barramento & Dispositivos \\
+\midrule
+SDA  & 21 & I2C & BMP280 e LCD \\
+SCL  & 22 & I2C & BMP280 e LCD \\
+MOSI & 23 & SPI   & Flash W25Qxx \\
+MISO & 19 & SPI   & Flash W25Qxx \\
+SCK  & 18 & SPI   & Flash W25Qxx \\
+CS   & 5  & SPI   & Flash W25Qxx \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Protocolos de comunicação}
+
+\begin{itemize}
+  \item \textbf{I2C:} dois fios (SDA e SCL) e endereçamento de 7 bits. O
+        ESP32 é o mestre; o BMP280 (0x76) e o módulo PCF8574 do LCD (0x27) são
+        escravos. Como o barramento é compartilhado, o acesso é serializado por
+        um mutex (seção~\ref{sec:software}).
+  \item \textbf{SPI:} quatro fios (MOSI, MISO, SCK e CS) no periférico VSPI. A
+        biblioteca SPIMemory envia à flash os comandos de leitura do
+        identificador JEDEC, leitura, escrita e apagamento de setor.
+  \item \textbf{Serial (UART):} 115200~baud, usada para mensagens de
+        inicialização, erros e confirmação de cada pacote gravado.
+\end{itemize}
+
+\subsection{Alimentação}
+
+Duas células 18650 em paralelo (3,7~V nominais) dobram a capacidade em relação
+a uma célula. Um conversor step-up eleva a tensão para 5~V, que alimenta o
+ESP32 e o LCD.
+
+%--------------------------------------------------------------------
+\section{Arquitetura de software com FreeRTOS}
+\label{sec:software}
+
+O projeto usa o framework Arduino sobre o ESP32, cujo núcleo executa
+FreeRTOS \cite{esp-idf-freertos}, e divide o trabalho em três tarefas
+principais: \textbf{Acquisition}, \textbf{Storage} e \textbf{Display}. Cada
+uma vive em um módulo próprio (\cod{lib/acquisition}, \cod{lib/storage} e
+\cod{lib/display}) com duas funções públicas, \cod{setup()} e a criação da
+tarefa. O \cod{main.cpp} apenas inicializa os periféricos e cria as tarefas; o
+\cod{loop()} fica vazio.
+
+\begin{table}[htbp]
+\centering
+\caption{Tarefas FreeRTOS.}
+\small
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}Xccl@{}}
+\toprule
+Tarefa & Função & Prioridade & Núcleo & Período \\
+\midrule
+Acquisition & Lê pressão e temperatura no BMP280 e publica o resultado em
+  \cod{globalData} & 4 & 1 & 2~s (\cod{vTaskDelayUntil}) \\
+Storage & Copia \cod{globalData} e grava o pacote na flash & 2 & 0 &
+  3~s (\cod{vTaskDelay}) \\
+Display & Copia \cod{globalData} e atualiza o LCD & 2 & 0 &
+  1~s (\cod{vTaskDelayUntil}) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Cada tarefa tem pilha de 4096 bytes. A Acquisition tem a maior prioridade e
+fica sozinha no núcleo 1; Storage e Display dividem o núcleo 0.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.92, transform shape]
+  \node[box, minimum width=2.8cm] (bmp) at (0,3.4)
+        {\textbf{BMP280}\\ {\scriptsize sensor \textperiodcentered{} I2C 0x76}};
+  \node[box, minimum width=2.8cm, minimum height=1.6cm] (acq) at (0,1)
+        {\textbf{Acquisition}\\ {\scriptsize núcleo 1}\\ {\scriptsize prioridade 4}};
+  \node[main, minimum width=3cm, minimum height=1.6cm] (glob) at (4.4,1)
+        {\textbf{globalData}\\ {\scriptsize temp. e pressão}\\ {\scriptsize timestamp e valid}};
+  \node[box, minimum width=2.6cm, minimum height=1.6cm] (sto) at (9,2.6)
+        {\textbf{Storage}\\ {\scriptsize núcleo 0}\\ {\scriptsize prioridade 2}};
+  \node[box, minimum width=2.6cm, minimum height=1.6cm] (dis) at (9,-0.6)
+        {\textbf{Display}\\ {\scriptsize núcleo 0}\\ {\scriptsize prioridade 2}};
+  \node[box, minimum width=1.9cm] (fl) at (13,2.6)
+        {\textbf{W25Qxx}\\ {\scriptsize flash SPI}};
+  \node[box, minimum width=1.9cm] (lcd) at (13,-0.6)
+        {\textbf{LCD 16x2}\\ {\scriptsize I2C 0x27}};
+
+  \draw[->] (bmp) -- (acq) node[midway, right, lbl] {lê via I2C};
+  \draw[->] (acq) -- (glob) node[midway, above, lbl] {escreve};
+  \draw[->] (glob.east |- 0,1.3) -- ++(0.6,0) |- (sto.west)
+        node[pos=0.75, above, lbl] {lê cópia};
+  \draw[->] (glob.east |- 0,0.7) -- ++(0.6,0) |- (dis.west)
+        node[pos=0.75, above, lbl] {lê cópia};
+  \draw[->] (sto) -- (fl) node[midway, above, lbl] {grava};
+  \draw[->] (dis) -- (lcd) node[midway, above, lbl] {escreve};
+  \node[lbl] at (4.4,-0.55) {protegido por \cod{dataMutex}};
+
+  \draw[dashed, thick, blue!60!black] (acq.south) -- (0,-2.2) -- (9,-2.2) -- (dis.south);
+  \node[lbl] at (4.5,-2.5) {\cod{i2cMutex}: um acesso por vez ao barramento I2C};
+\end{tikzpicture}
+\caption{Tarefas FreeRTOS e dados compartilhados: Acquisition produz;
+Storage e Display apenas leem uma cópia de \cod{globalData} sob o
+\cod{dataMutex}, e o \cod{i2cMutex} impede que Acquisition e Display usem o
+I2C ao mesmo tempo.}
+\label{fig:software}
+\end{figure}
+
+\subsection{Dados compartilhados e sincronização}
+
+O modelo é produtor e consumidores: a Acquisition produz, Storage e Display
+consomem. A exclusão mútua usa mutexes do FreeRTOS \cite{freertos-mutex}.
+\begin{itemize}
+  \item \textbf{\cod{globalData}:} estrutura \cod{DataPacket} com
+        \cod{timestamp\_ms}, pressão (hPa), temperatura (\graus) e o indicador
+        \cod{valid}, que fica falso se o sensor devolver \cod{NaN}. Tem
+        tipicamente 16 bytes por causa do alinhamento.
+  \item \textbf{\cod{dataMutex}:} protege \cod{globalData}. A Acquisition
+        escreve; Storage e Display leem uma cópia local e liberam o mutex em
+        seguida.
+  \item \textbf{\cod{i2cMutex}:} serializa o uso do barramento I2C entre o
+        BMP280 (Acquisition) e o LCD (Display).
+  \item \textbf{Tempos limite:} Acquisition e Display esperam até 200~ms pelo
+        I2C e 100~ms pelos dados; se não conseguem, pulam o ciclo e tentam no
+        seguinte. A Storage espera sem limite (\cod{portMAX\_DELAY}) pelo
+        \cod{dataMutex}.
+\end{itemize}
+
+\subsection{Inicialização}
+
+\begin{enumerate}
+  \item Abre a serial a 115200~baud e inicia o I2C nos GPIO 21 e 22.
+  \item Cria os dois mutexes; se falhar, trava com mensagem na serial.
+  \item \cod{Display::setup()} inicializa o LCD, mostra a tela de abertura por
+        1,5~s e cadastra o caractere de grau.
+  \item \cod{Acquisition::setup()} inicia o BMP280 no endereço 0x76.
+  \item \cod{Storage::setup()} inicia o SPI, detecta a flash e lê o
+        identificador JEDEC e a capacidade.
+  \item Só então cria as três tarefas. Qualquer falha nas etapas 3 a 5
+        interrompe a inicialização com mensagem de erro.
+\end{enumerate}
+
+%--------------------------------------------------------------------
+\section{Estratégias de desenvolvimento}
+
+O desenvolvimento usou PlatformIO \cite{platformio} com dois ambientes:
+\cod{principal}, que compila o \cod{main.cpp}, e \cod{testes}, que compila o
+\cod{testes.cpp} para validar o hardware isoladamente. As bibliotecas são
+Adafruit BMP280, Adafruit Unified Sensor, LiquidCrystal\_I2C
+\cite{liquidcrystal} e SPIMemory. Cada tema da disciplina aparece da seguinte
+forma.
+
+\subsection{Comunicação serial}
+
+A serial a 115200~baud é o canal de depuração. Registra a inicialização de cada
+módulo, os erros de sensor e de flash, o identificador JEDEC e a capacidade da
+memória, e o endereço de cada pacote gravado. O mesmo valor está em
+\cod{monitor\_speed} no \cod{platformio.ini}.
+
+\subsection{Barramento I2C}
+
+BMP280 e LCD dividem os fios SDA e SCL. O firmware de testes inclui um
+\textit{scanner} I2C que varre os endereços de 1 a 126 e confirma o 0x27 e o
+0x76. No firmware principal, o \cod{i2cMutex} impede que a leitura do sensor e a
+escrita no LCD se sobreponham. O display também reduz o tráfego no barramento:
+guarda o último texto de cada linha e só reescreve a que mudou, sem usar
+\cod{lcd.clear()}.
+
+\subsection{Barramento SPI e memória flash}
+
+A flash W25Qxx usa o VSPI com pinos definidos em \cod{globals.hpp}. O registro
+funciona como um log circular de pacotes consecutivos:
+\begin{enumerate}
+  \item Antes de gravar, lê o destino em blocos de 32 bytes e verifica se está
+        apagado (todos os bytes em 0xFF).
+  \item Se o destino está ocupado, apaga o setor de 4096 bytes correspondente.
+  \item Grava o pacote e o lê de volta, comparando com \cod{memcmp}; uma
+        divergência é registrada como erro.
+  \item Ao chegar ao fim da memória, volta ao endereço 0.
+\end{enumerate}
+Com pacotes de 16 bytes, um setor guarda 256 leituras, ou cerca de 12,8 minutos
+de registro no período de 3~s. O apagamento só ocorre quando necessário, o que
+limita o desgaste da flash.
+
+\subsection{Temporização}
+
+Os períodos vêm do tick do FreeRTOS. \cod{pdMS\_TO\_TICKS} converte
+milissegundos em ticks. Acquisition e Display usam \cod{vTaskDelayUntil}
+\cite{freertos-delayuntil}, que mantém o período fixo mesmo quando o corpo da
+tarefa demora, sem acumular atraso. A Storage usa \cod{vTaskDelay}
+\cite{freertos-delay}, então seu período é de 3~s mais o tempo de cada
+gravação. O instante de cada leitura é guardado com \cod{millis()}. O projeto
+não configura timers de hardware nem \textit{software timers} próprios.
+
+\subsection{Sistema operacional de tempo real}
+
+Tarefas periódicas bloqueadas em \cod{vTaskDelayUntil} ou \cod{vTaskDelay}
+liberam a CPU para as demais. \cod{xTaskCreatePinnedToCore}
+\cite{esp-idf-smp} fixa a Acquisition no núcleo 1, com a maior prioridade, para
+que a amostragem não seja atrasada pela gravação em flash ou pelo LCD, que
+ficam no núcleo 0. Mutexes substituem variáveis globais livres e evitam
+condições de corrida.
+
+\subsection{Apresentação dos dados}
+
+O LCD mostra \cod{Temp: 28.4\graus} na primeira linha e a pressão em hPa, sem
+casas decimais, na segunda. O símbolo de grau é um caractere personalizado
+criado com \cod{createChar}. Enquanto não há leitura válida, o display exibe
+``Aguardando dado dos sensores\ldots''.
+
+%--------------------------------------------------------------------
+\section{Testes e validação}
+
+A validação combina um firmware de testes de hardware, com execução linear, e
+proteções internas no firmware principal.
+
+\textbf{Firmware de testes (\cod{testes.cpp}):}
+\begin{itemize}
+  \item O \textit{scanner} I2C lista os dispositivos encontrados e confirma os
+        endereços do LCD e do sensor.
+  \item Inicializa o LCD e exibe a mensagem de abertura.
+  \item Inicializa a flash e imprime o identificador JEDEC e a capacidade, o que
+        comprova a fiação SPI e o pino CS.
+  \item A cada 5~s, lê o sensor, imprime tempo, pressão e temperatura na serial
+        e grava o pacote na flash com verificação por releitura.
+\end{itemize}
+
+\textbf{Proteções no firmware principal:}
+\begin{itemize}
+  \item Leituras \cod{NaN} do sensor deixam \cod{valid} falso e não atualizam
+        \cod{globalData}.
+  \item A gravação é conferida por releitura e \cod{memcmp}.
+  \item Falhas na criação dos mutexes ou na inicialização dos módulos
+        interrompem o sistema com mensagem na serial, em vez de rodar com
+        hardware ausente.
+  \item Tempos limite nos mutexes evitam bloqueio permanente de Acquisition e
+        Display.
+\end{itemize}
+
+%--------------------------------------------------------------------
+\section{Resultados, limitações e trabalhos futuros}
+\label{sec:resultados}
+
+O protótipo montado (Figura~\ref{fig:prototipo}) funciona e exibe as leituras no
+LCD, como mostra a Figura~\ref{fig:lcd}: 27,5~\graus{} e 1010~hPa. Conforme o
+código, o sistema lê o sensor a cada 2~s, atualiza o LCD a cada 1~s e grava um
+pacote de 16 bytes na flash a cada 3~s, com as três tarefas independentes e
+sem acesso simultâneo aos recursos compartilhados. O repositório não traz
+medições de autonomia, consumo ou taxa de erro; esses números ainda precisam
+ser levantados em bancada.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.6\textwidth]{../docs/lcd_leitura.jpg}
+\caption{Leitura exibida no LCD: temperatura de 27,5~\graus{} e pressão de
+1010~hPa.}
+\label{fig:lcd}
+\end{figure}
+
+\subsection{Limitações da versão atual}
+
+\begin{itemize}
+  \item \textbf{Endereço do log:} \cod{logAddress} começa em 0 a cada
+        reinício. Depois de um reset, o registro volta ao início e apaga os
+        setores já ocupados, perdendo o histórico anterior.
+  \item \textbf{Períodos independentes:} a coleta (2~s) e a gravação (3~s) não
+        são sincronizadas, então alguns pacotes gravados se repetem e outras
+        leituras não chegam à flash. O \cod{timestamp\_ms} permite identificar
+        as repetições.
+  \item \textbf{Leitura inválida:} a Storage grava o pacote mesmo com
+        \cod{valid} falso, como acontece antes da primeira leitura do sensor.
+  \item \textbf{Recuperação dos dados:} o firmware principal não tem rotina para
+        ler o log de volta; a análise posterior exige leitura direta da flash.
+  \item \textbf{Instante relativo:} \cod{millis()} reinicia a cada partida,
+        então o \cod{timestamp\_ms} indica o tempo desde a inicialização, e não
+        data e hora.
+\end{itemize}
+
+\subsection{Trabalhos futuros}
+
+\begin{enumerate}
+  \item Localizar o primeiro endereço livre da flash na inicialização, para
+        continuar o log após um reset.
+  \item Gravar somente pacotes novos e válidos, sincronizando a Storage com a
+        Acquisition.
+  \item Criar uma rotina que leia o log da flash e o envie pela serial.
+  \item Medir o consumo e a autonomia da estação com as baterias.
+\end{enumerate}
+
+%--------------------------------------------------------------------
+\section{Conclusão}
+
+O projeto entrega uma estação meteorológica funcional: leitura de temperatura e
+pressão, exibição no LCD e registro em flash, organizados em três tarefas
+FreeRTOS (Acquisition, Storage e Display) que se comunicam por uma estrutura
+protegida por mutex. O uso de I2C compartilhado, SPI, comunicação serial e
+temporização por ticks reúne os principais assuntos da disciplina, e a
+separação em módulos e o ambiente de testes de hardware facilitam a evolução do
+sistema. As limitações listadas, em especial a persistência do endereço do log,
+são os próximos passos naturais.
+
+%--------------------------------------------------------------------
+\begin{thebibliography}{99}
+
+\bibitem{repo}
+Repositório do projeto: código-fonte, \cod{platformio.ini} e README.
+\url{https://github.com/IsraelSoares0/Projeto_Estacao_Meteorologica}
+
+\bibitem{freertos-delayuntil}
+FreeRTOS. \textit{vTaskDelayUntil()}. Documentação da API do kernel.
+\url{https://freertos.org/Documentation/02-Kernel/04-API-references/02-Task-control/02-vTaskDelayUntil}
+
+\bibitem{freertos-delay}
+FreeRTOS. \textit{vTaskDelay()}. Documentação da API do kernel.
+\url{https://freertos.org/Documentation/02-Kernel/04-API-references/02-Task-control/01-vTaskDelay}
+
+\bibitem{freertos-mutex}
+FreeRTOS. \textit{xSemaphoreCreateMutex}, \textit{xSemaphoreTake} e
+\textit{xSemaphoreGive}. Documentação da API de semáforos e mutexes.
+\url{https://www.freertos.org/Documentation/02-Kernel/04-API-references/10-Semaphore-and-Mutexes/06-xSemaphoreCreateMutex}
+
+\bibitem{esp-idf-freertos}
+Espressif. \textit{FreeRTOS (IDF)}. ESP-IDF Programming Guide.
+\url{https://docs.espressif.com/projects/esp-idf/en/v5.2.3/esp32/api-reference/system/freertos_idf.html}
+
+\bibitem{esp-idf-smp}
+Espressif. \textit{ESP-IDF FreeRTOS (SMP)}, incluindo
+\textit{xTaskCreatePinnedToCore}.
+\url{https://docs.espressif.com/projects/esp-idf/en/v4.4.7/api-guides/freertos-smp.html}
+
+\bibitem{adafruit-bmp280}
+Adafruit. \textit{Adafruit BMP280 Library}. Repositório e referência da classe
+\texttt{Adafruit\_BMP280}.
+\url{https://github.com/adafruit/Adafruit_BMP280_Library} e
+\url{https://adafruit.github.io/Adafruit_BMP280_Library/html/class_adafruit___b_m_p280.html}
+
+\bibitem{bosch-bmp280}
+Bosch Sensortec. \textit{BMP280: pressure sensor}. Página do produto e
+documentação.
+\url{https://bosch-sensortec.com/products/environmental-sensors/pressure-sensors/bmp280}
+
+\bibitem{liquidcrystal}
+\textit{LiquidCrystal I2C}. Arduino Library Reference.
+\url{https://reference.arduino.cc/reference/en/libraries/liquidcrystal-i2c}
+
+\bibitem{spimemory}
+Marzogh. \textit{SPIMemory}: biblioteca Arduino para memórias flash SPI.
+\url{https://github.com/Marzogh/SPIMemory} e
+\url{https://www.arduino.cc/reference/en/libraries/spimemory}
+
+\bibitem{platformio}
+PlatformIO. \textit{Espressif 32}: plataforma de desenvolvimento.
+\url{https://docs.platformio.org/en/stable/platforms/espressif32.html}
+
+\end{thebibliography}
+
+\end{document}
