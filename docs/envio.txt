@@ -1,0 +1,8 @@
+Grupo 8: Estação Meteorológica com ESP32
+
+Integrantes:
+HUGO HENRIQUE DE VASCONCELOS FIGUEIREDO
+NORMANDO DE ALMEIDA RODRIGUES
+ISRAEL SOARES DE CASTRO FILHO
+
+Link para repositório: https://github.com/IsraelSoares0/Projeto_Estacao_Meteorologica
